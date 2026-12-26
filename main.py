@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
-"""Exact Chinese Postman: total weight + min perfect matching on odd-degree vertices.
-All-pairs Dijkstra from odd vertices (adjacency keeps the minimum parallel edge,
-while the total sums ALL edges, parallel edges included) + bitmask DP matching."""
-import sys, os, glob, heapq
-sys.setrecursionlimit(1000000)
+"""Exact Chinese Postman: least total weight of a closed walk covering every edge.
+
+Answer = (sum of ALL edge weights) + (min-weight perfect matching on the
+odd-degree vertices, with shortest-path distances between them).
+
+Speed design (N <= 32, M <= 1000, odd vertices k <= 18):
+- one pass over the int stream: total, degree parity, and the minimum
+  parallel edge per vertex pair in a flat n*n list (self-loops only add
+  weight and +2 degree, so they never affect parity or shortest paths);
+- Dijkstra from each odd vertex over that min-edge adjacency, with heapq
+  functions bound locally, stopping once every odd vertex is settled;
+- matching by an iterative DP over only the masks reachable by repeatedly
+  pairing the lowest unpaired vertex (4,181 of 262,144 masks at k = 18),
+  held in one flat list indexed by mask.
+"""
+import sys, os, glob
+from heapq import heappush, heappop
+
+INF = 1 << 62
+
 
 def _read_input():
     if len(sys.argv) > 1:
-        with open(sys.argv[1], 'r') as f:
+        with open(sys.argv[1], 'rb') as f:
             return f.read(), None
     ins = sorted(glob.glob('/input/*.in'))
     if len(ins) == 1:
         path = ins[0]
-        with open(path, 'r') as f:
+        with open(path, 'rb') as f:
             data = f.read()
         stem = os.path.splitext(os.path.basename(path))[0]
         return data, '/output/' + stem + '.out'
-    return sys.stdin.read(), None
+    return sys.stdin.buffer.read(), None
+
 
 def _emit(text, out_path):
     if out_path is not None:
@@ -26,82 +42,112 @@ def _emit(text, out_path):
     else:
         sys.stdout.write(text)
 
-def dijkstra(src, adj, n):
-    INF = 10**30
-    dist = [INF]*n; dist[src] = 0
-    pq = [(0, src)]
-    while pq:
-        d, u = heapq.heappop(pq)
-        if d != dist[u]:
-            continue
-        for v, w in adj[u]:
-            nd = d + w
-            if nd < dist[v]:
-                dist[v] = nd; heapq.heappush(pq, (nd, v))
-    return dist
-
-def solve_one(n, edges):
-    total = 0
-    deg = [0]*n
-    best_edge = {}
-    for u, v, w in edges:
-        total += w
-        deg[u] += 1; deg[v] += 1
-        key = (u, v) if u < v else (v, u)
-        if key not in best_edge or w < best_edge[key]:
-            best_edge[key] = w
-    adj = [[] for _ in range(n)]
-    for (u, v), w in best_edge.items():
-        adj[u].append((v, w)); adj[v].append((u, w))
-    odd = [i for i in range(n) if deg[i] % 2 == 1]
-    k = len(odd)
-    if k == 0:
-        return total
-    # distances between odd vertices
-    dists = {}
-    for i, s in enumerate(odd):
-        d = dijkstra(s, adj, n)
-        for j, t in enumerate(odd):
-            dists[(i, j)] = d[t]
-    from functools import lru_cache
-    @lru_cache(maxsize=None)
-    def dp(mask):
-        if mask == 0:
-            return 0
-        lsb = mask & -mask
-        i = lsb.bit_length() - 1
-        rest = mask ^ lsb
-        best = 10**30
-        m = rest
-        while m:
-            l2 = m & -m
-            j = l2.bit_length() - 1
-            val = dists[(i, j)] + dp(rest ^ l2)
-            if val < best:
-                best = val
-            m ^= l2
-        return best
-    return total + dp((1 << k) - 1)
 
 def solve(data):
-    it = iter(data.split())
-    try:
-        t = int(next(it))
-    except StopIteration:
+    vals = list(map(int, data.split()))
+    if not vals:
         return ''
+    it = iter(vals)
+    t = next(it)
     out = []
+    out_append = out.append
     for _ in range(t):
-        n = int(next(it)); m = int(next(it))
-        edges = []
+        n = next(it); m = next(it)
+        total = 0
+        parity = bytearray(n)
+        nn = n * n
+        minw = [INF] * nn
         for _ in range(m):
-            u = int(next(it)); v = int(next(it)); w = int(next(it))
-            edges.append((u, v, w))
-        out.append(str(solve_one(n, edges)))
+            u = next(it); v = next(it); w = next(it)
+            total += w
+            if u == v:
+                continue
+            parity[u] ^= 1; parity[v] ^= 1
+            a = u * n + v
+            if w < minw[a]:
+                minw[a] = w; minw[v * n + u] = w
+        odd = [i for i in range(n) if parity[i]]
+        k = len(odd)
+        if k == 0:
+            out_append(str(total))
+            continue
+        # adjacency from the min-edge matrix
+        adj = [[] for _ in range(n)]
+        for u in range(n):
+            base = u * n
+            au = adj[u]
+            for v in range(u + 1, n):
+                w = minw[base + v]
+                if w != INF:
+                    au.append((v, w))
+                    adj[v].append((u, w))
+        # flat k x k shortest-path distances between odd vertices
+        dist = [0] * (k * k)
+        odd_index = [-1] * n
+        for i, v in enumerate(odd):
+            odd_index[v] = i
+        for i, s in enumerate(odd):
+            d = [INF] * n
+            d[s] = 0
+            pq = [(0, s)]
+            remaining = k
+            base = i * k
+            while pq:
+                du, u = heappop(pq)
+                if du != d[u]:
+                    continue
+                oi = odd_index[u]
+                if oi >= 0:
+                    dist[base + oi] = du
+                    remaining -= 1
+                    if remaining == 0:
+                        break
+                for v, w in adj[u]:
+                    nd = du + w
+                    if nd < d[v]:
+                        d[v] = nd
+                        heappush(pq, (nd, v))
+        if k == 2:
+            out_append(str(total + dist[1]))
+            continue
+        # iterative DP over reachable masks only: always pair the lowest
+        # unpaired vertex next, layer by layer (2 more bits per layer)
+        full = (1 << k) - 1
+        dp = [INF] * (full + 1)
+        dp[0] = 0
+        layer = [0]
+        for _step in range(k // 2):
+            nxt = []
+            nxt_append = nxt.append
+            seen = set()
+            for mask in layer:
+                dm = dp[mask]
+                rem = full ^ mask
+                lsb = rem & -rem
+                i = lsb.bit_length() - 1
+                rest = rem ^ lsb
+                base = i * k
+                mm = rest
+                while mm:
+                    l2 = mm & -mm
+                    j = l2.bit_length() - 1
+                    nmask = mask | lsb | l2
+                    val = dm + dist[base + j]
+                    if val < dp[nmask]:
+                        dp[nmask] = val
+                        if nmask not in seen:
+                            seen.add(nmask)
+                            nxt_append(nmask)
+                    mm ^= l2
+            layer = nxt
+        out_append(str(total + dp[full]))
     return '\n'.join(out) + ('\n' if out else '')
+
 
 def main():
     data, out_path = _read_input()
     _emit(solve(data), out_path)
+
 
 if __name__ == '__main__':
     main()
